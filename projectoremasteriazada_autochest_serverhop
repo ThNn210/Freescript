@@ -10,49 +10,50 @@ local LocalPlayer = Players.LocalPlayer
 local PlaceId = game.PlaceId
 local JobId = game.JobId
 
-local function getGlobalEnv()
-    return (getgenv and getgenv()) or _G
+local env = (getgenv and getgenv()) or _G
+if env.AutoChestHopRunning then
+	return
 end
+env.AutoChestHopRunning = true
 
-local globalEnv = getGlobalEnv()
-
--- Cho phép chạy lại sạch khi đổi server / re-execute
-if globalEnv.AutoChestHopV2Running then
-    return
-end
-globalEnv.AutoChestHopV2Running = true
-
--- Cấu hình V2 - Projeto Remasterizado (Fast)
+-- Cấu hình
 local Config = {
-    Enabled = true,
-    GameName = "Projeto Remasterizado",
-    Version = "V2 Fast",
-    ChestDelay = 0.36, -- Chế độ Fast: giảm độ trễ giữa mỗi rương
-    WaitBeforeHop = 0.8,
-    TeamName = "Pirates",
-    MaxTeamAttemptsBeforeSkip = 8,
-    MaxHopRetries = 30,
-    ScriptUrl = "https://raw.githubusercontent.com/ThNn210/Freescript/refs/heads/main/projectoremasteriazada_autochest_serverhop"
+	Enabled = true,
+	ChestDelay = 0.24,
+	WaitBeforeHop = 0.8,
+	TeamName = "Pirates",
+	MaxHopRetries = 30,
+	-- Nếu đã bỏ file vào autoexec thì để "" để tránh chạy 2 lần; nếu chạy bằng loadstring thì dán link raw vào đây
+	ScriptUrl = "https://raw.githubusercontent.com/ThNn210/Freescript/refs/heads/main/projectoremasteriazada_autochest_serverhop"
 }
 
 local State = {
-    isHopping = false,
-    lastTeamFire = 0,
-    teamAttempts = 0,
-    queuedTeleport = false
+	isHopping = false,
+	lastTeamFire = 0
 }
 
 -- ==========================================
--- GIAO DIỆN THÔNG BÁO TRẠNG THÁI GIỮA MÀN HÌNH
+-- DỌN GUI CŨ & TẠO HUD V2 FAST
 -- ==========================================
+for _, parent in ipairs({ CoreGui, LocalPlayer:FindFirstChild("PlayerGui") }) do
+	if parent then
+		for _, child in ipairs(parent:GetChildren()) do
+			if child.Name == "AutoChestHopHUD" then
+				pcall(function()
+					child:Destroy()
+				end)
+			end
+		end
+	end
+end
+
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "AutoChestHopHUD"
 ScreenGui.ResetOnSpawn = false
-pcall(function()
-    ScreenGui.Parent = CoreGui
-end)
-if not ScreenGui.Parent then
-    ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+if not pcall(function()
+	ScreenGui.Parent = CoreGui
+end) then
+	ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 end
 
 local StatusFrame = Instance.new("Frame")
@@ -89,7 +90,7 @@ local StatusLabel = Instance.new("TextLabel")
 StatusLabel.Size = UDim2.new(1, -20, 0, 26)
 StatusLabel.Position = UDim2.new(0, 10, 0, 26)
 StatusLabel.BackgroundTransparency = 1
-StatusLabel.Text = "Trạng thái: Đang khởi tạo V2 Fast..."
+StatusLabel.Text = "Trạng thái: Đang khởi tạo..."
 StatusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 StatusLabel.Font = Enum.Font.GothamBold
 StatusLabel.TextSize = 14
@@ -111,294 +112,232 @@ btnCorner.Parent = ToggleBtn
 
 local currentStatusText = ""
 local function setStatus(text, accentColor)
-    if currentStatusText ~= text then
-        currentStatusText = text
-        StatusLabel.Text = text
-        if accentColor then
-            Stroke.Color = accentColor
-        end
-    end
+	if currentStatusText ~= text then
+		currentStatusText = text
+		StatusLabel.Text = text
+		if accentColor then
+			Stroke.Color = accentColor
+		end
+	end
 end
 
 ToggleBtn.MouseButton1Click:Connect(function()
-    Config.Enabled = not Config.Enabled
-    if Config.Enabled then
-        State.teamAttempts = 0
-        ToggleBtn.Text = "Đang chạy (ON)"
-        ToggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 95)
-        setStatus("Trạng thái: Đã bật lại V2 Fast", Color3.fromRGB(65, 175, 115))
-    else
-        State.isHopping = false
-        ToggleBtn.Text = "Đã tạm dừng (OFF)"
-        ToggleBtn.BackgroundColor3 = Color3.fromRGB(180, 65, 65)
-        setStatus("Trạng thái: Đã tạm dừng", Color3.fromRGB(180, 65, 65))
-    end
+	Config.Enabled = not Config.Enabled
+	if Config.Enabled then
+		ToggleBtn.Text = "Đang chạy (ON)"
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 95)
+		setStatus("Trạng thái: Đã bật lại", Color3.fromRGB(65, 175, 115))
+	else
+		State.isHopping = false
+		ToggleBtn.Text = "Đã tạm dừng (OFF)"
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(180, 65, 65)
+		setStatus("Trạng thái: Đã tạm dừng", Color3.fromRGB(180, 65, 65))
+	end
 end)
 
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if not gameProcessed and input.KeyCode == Enum.KeyCode.RightControl then
-        ScreenGui.Enabled = not ScreenGui.Enabled
-    end
+	if not gameProcessed and input.KeyCode == Enum.KeyCode.RightControl then
+		ScreenGui.Enabled = not ScreenGui.Enabled
+	end
 end)
 
 -- ==========================================
--- CÁC HÀM LOGIC CHÍNH
+-- LOGIC CHÍNH
 -- ==========================================
-
--- Đăng ký chạy lại cho lần teleport tiếp theo (reset cờ trước khi chạy lại)
-local function queueNextRun(forceRequeue)
-    if State.queuedTeleport and not forceRequeue then return end
-
-    local payload = [[
-        local env = (getgenv and getgenv()) or _G
-        if env then env.AutoChestHopV2Running = false end
-    ]]
-    if Config.ScriptUrl and Config.ScriptUrl ~= "" then
-        payload = payload .. string.format(
-            '\nloadstring(game:HttpGet(%q, true))()',
-            Config.ScriptUrl
-        )
-    end
-
-    local queued = false
-    local candidates = {
-        queueonteleport,
-        queue_on_teleport,
-        globalEnv.queueonteleport,
-        globalEnv.queue_on_teleport
-    }
-
-    for _, fn in ipairs(candidates) do
-        if type(fn) == "function" then
-            if pcall(fn, payload) then
-                queued = true
-            end
-        end
-    end
-
-    State.queuedTeleport = queued
+local function getCharacter()
+	local charsFolder = workspace:FindFirstChild("Characters")
+	local char = charsFolder and charsFolder:FindFirstChild(LocalPlayer.Name)
+	if not char then
+		char = LocalPlayer.Character or workspace:FindFirstChild(LocalPlayer.Name)
+	end
+	if char and char.Parent and char:FindFirstChild("HumanoidRootPart") then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health > 0 then
+			return char
+		end
+	end
+	return nil
 end
 
--- Kiểm tra tồn tại an toàn: ưu tiên workspace.Characters, fallback LocalPlayer.Character / workspace
-local function getCharacterInFolder()
-    local charsFolder = workspace:FindFirstChild("Characters")
-    local char = charsFolder and charsFolder:FindFirstChild(LocalPlayer.Name)
-
-    if not char then
-        char = LocalPlayer.Character or workspace:FindFirstChild(LocalPlayer.Name)
-    end
-
-    if char and char.Parent and char:FindFirstChild("HumanoidRootPart") then
-        local hum = char:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health > 0 then
-            return char
-        end
-    end
-
-    return nil
-end
-
--- Kiểm tra đã chọn phe / vào game chưa để tránh spam chọn phe khi đã vào rồi
-local function isTeamAlreadySelected()
-    if LocalPlayer.Team and LocalPlayer.Team.Name == Config.TeamName then
-        return true
-    end
-    return getCharacterInFolder() ~= nil
-end
-
--- Gọi sự kiện chọn phe an toàn (dùng os.clock, có cooldown 2.5s tránh spam)
 local function tryJoinTeam()
-    if isTeamAlreadySelected() then
-        State.teamAttempts = 0
-        return true
-    end
+	if LocalPlayer.Team and LocalPlayer.Team.Name == Config.TeamName then
+		return
+	end
+	if os.clock() - State.lastTeamFire < 2.5 then
+		return
+	end
+	State.lastTeamFire = os.clock()
 
-    local now = os.clock()
-    if now - State.lastTeamFire < 2.5 then
-        return false
-    end
-    State.lastTeamFire = now
-    State.teamAttempts += 1
-
-    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    local teamEvent = remotes and remotes:FindFirstChild("TeamChosen")
-    if teamEvent and teamEvent:IsA("RemoteEvent") then
-        pcall(function()
-            teamEvent:FireServer(Config.TeamName)
-        end)
-    end
-
-    return false
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local teamEvent = remotes and remotes:FindFirstChild("TeamChosen")
+	if teamEvent and teamEvent:IsA("RemoteEvent") then
+		pcall(function()
+			teamEvent:FireServer(Config.TeamName)
+		end)
+	end
 end
 
--- Hàm chạm rương nhanh cho BasePart có TouchInterest
 local function touchChest(root, chest)
-    if firetouchinterest and root and root.Parent and chest and chest.Parent then
-        pcall(function()
-            firetouchinterest(root, chest, 0)
-            firetouchinterest(root, chest, 1)
-        end)
-    end
+	if firetouchinterest and root and root.Parent and chest and chest.Parent then
+		pcall(function()
+			firetouchinterest(root, chest, 0)
+			firetouchinterest(root, chest, 1)
+		end)
+	end
 end
 
--- Hàm Server Hop an toàn (ưu tiên server ít người, chịu lỗi mạng, luôn tái đăng ký queue cho chặng tiếp)
+local function queueNextHop()
+	local source = [[
+		local e = (getgenv and getgenv()) or _G
+		if e then e.AutoChestHopRunning = false end
+	]]
+	if Config.ScriptUrl ~= "" then
+		source = source .. string.format('\nloadstring(game:HttpGet(%q, true))()', Config.ScriptUrl)
+	end
+
+	local qfn = queueonteleport
+		or queue_on_teleport
+		or env.queueonteleport
+		or env.queue_on_teleport
+
+	if type(qfn) == "function" then
+		pcall(qfn, source)
+	end
+end
+
 local function serverHop()
-    if State.isHopping or not Config.Enabled then return end
-    State.isHopping = true
-    State.queuedTeleport = false
+	if State.isHopping or not Config.Enabled then
+		return
+	end
+	State.isHopping = true
+	setStatus("Hết rương! Đang tìm server ít người...", Color3.fromRGB(235, 165, 50))
 
-    setStatus("Hết rương! Đang tìm server ít người...", Color3.fromRGB(235, 165, 50))
+	local failConn
+	failConn = TeleportService.TeleportInitFailed:Connect(function()
+		State.isHopping = false
+		if failConn then
+			failConn:Disconnect()
+		end
+	end)
 
-    local failConn
-    failConn = TeleportService.TeleportInitFailed:Connect(function()
-        State.isHopping = false
-        State.queuedTeleport = false
-        if failConn then failConn:Disconnect() end
-    end)
+	local tries = 0
+	while Config.Enabled and State.isHopping and tries < Config.MaxHopRetries do
+		tries += 1
 
-    local retries = 0
-    while Config.Enabled and State.isHopping and retries < Config.MaxHopRetries do
-        retries += 1
+		local ok, data = pcall(function()
+			local url = string.format(
+				"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true",
+				PlaceId
+			)
+			return HttpService:JSONDecode(game:HttpGet(url, true))
+		end)
 
-        -- Luôn làm mới queue trước mỗi lần thử teleport để tránh bị rớt sau lần hop đầu
-        queueNextRun(true)
+		if ok and type(data) == "table" and type(data.data) == "table" then
+			local list = {}
+			for _, srv in ipairs(data.data) do
+				if type(srv) == "table"
+					and srv.id ~= JobId
+					and tonumber(srv.playing)
+					and tonumber(srv.maxPlayers)
+					and srv.playing > 0
+					and srv.playing < srv.maxPlayers - 1 then
+					table.insert(list, srv.id)
+				end
+			end
 
-        local success, result = pcall(function()
-            local url = string.format(
-                "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true",
-                PlaceId
-            )
-            local raw = game:HttpGet(url, true)
-            return HttpService:JSONDecode(raw)
-        end)
+			if #list > 0 then
+				local target = list[math.random(1, math.min(#list, 5))]
+				setStatus("Đang chuyển sang server ít người...", Color3.fromRGB(80, 160, 255))
+				queueNextHop()
+				pcall(function()
+					TeleportService:TeleportToPlaceInstance(PlaceId, target, LocalPlayer)
+				end)
+				task.wait(4.5)
+			else
+				setStatus("Chưa có server trống, thử lại...", Color3.fromRGB(235, 165, 50))
+				task.wait(2.5)
+			end
+		else
+			setStatus("Mạng/API lỗi, đợi 4s rồi thử lại...", Color3.fromRGB(235, 165, 50))
+			task.wait(4)
+		end
+	end
 
-        if success and type(result) == "table" and type(result.data) == "table" then
-            local candidates = {}
-            for _, server in ipairs(result.data) do
-                if type(server) == "table"
-                    and server.id ~= JobId
-                    and tonumber(server.playing)
-                    and tonumber(server.maxPlayers)
-                    and server.playing > 0
-                    and server.playing < server.maxPlayers - 1 then
-                    table.insert(candidates, server.id)
-                end
-            end
-
-            if #candidates > 0 then
-                local poolSize = math.min(#candidates, 5)
-                local targetServer = candidates[math.random(1, poolSize)]
-                setStatus("Đang chuyển sang server ít người...", Color3.fromRGB(80, 160, 255))
-
-                local tpOk = pcall(function()
-                    TeleportService:TeleportToPlaceInstance(PlaceId, targetServer, LocalPlayer)
-                end)
-                if not tpOk then
-                    State.queuedTeleport = false
-                end
-                task.wait(4.5)
-            else
-                setStatus("Chưa có server trống, thử lại sau 2.5s...", Color3.fromRGB(235, 165, 50))
-                task.wait(2.5)
-            end
-        else
-            setStatus("Mạng/API lỗi, đợi 4s rồi thử lại...", Color3.fromRGB(235, 165, 50))
-            task.wait(4)
-        end
-    end
-
-    if failConn then failConn:Disconnect() end
-    State.isHopping = false
-    State.queuedTeleport = false
-    if Config.Enabled then
-        setStatus("Đổi server tạm nghỉ nhịp, thử lại sau...", Color3.fromRGB(235, 165, 50))
-        task.wait(3)
-    end
+	if failConn then
+		failConn:Disconnect()
+	end
+	State.isHopping = false
 end
 
--- ==========================================
--- VÒNG LẶP CHÍNH (CHẠY TUẦN TỰ, KHÔNG CHỒNG CHÉO)
--- ==========================================
 task.spawn(function()
-    while true do
-        if not Config.Enabled or State.isHopping then
-            task.wait(0.2)
-            continue
-        end
+	while true do
+		if not Config.Enabled or State.isHopping then
+			task.wait(0.2)
+			continue
+		end
 
-        -- Bước 1: Kiểm tra tồn tại nhân vật & phe
-        local char = getCharacterInFolder()
-        if not char then
-            if not isTeamAlreadySelected() and State.teamAttempts < Config.MaxTeamAttemptsBeforeSkip then
-                setStatus(
-                    string.format("Đang gia nhập phe (%s) [%d/%d]...", Config.TeamName, State.teamAttempts + 1, Config.MaxTeamAttemptsBeforeSkip),
-                    Color3.fromRGB(235, 195, 65)
-                )
-                tryJoinTeam()
-                task.wait(0.6)
-                continue
-            else
-                State.teamAttempts = 0
-                setStatus("Đang đợi nhân vật/mạng, thử quét tiếp...", Color3.fromRGB(235, 165, 50))
-                task.wait(0.25)
-            end
-        else
-            State.teamAttempts = 0
-        end
+		local char = getCharacter()
+		if not char then
+			setStatus("Đang gia nhập phe (" .. Config.TeamName .. ")...", Color3.fromRGB(235, 195, 65))
+			tryJoinTeam()
+			task.wait(0.6)
+			continue
+		end
 
-        local root = char and char:FindFirstChild("HumanoidRootPart")
+		local root = char:FindFirstChild("HumanoidRootPart")
+		local chestsFolder = workspace:FindFirstChild("Chests")
+		local chests = {}
+		if chestsFolder then
+			for _, item in ipairs(chestsFolder:GetChildren()) do
+				if item:IsA("BasePart") then
+					table.insert(chests, item)
+				end
+			end
+		end
 
-        -- Bước 2: Quét rương BasePart trong workspace.Chests
-        local chestsFolder = workspace:FindFirstChild("Chests")
-        local chests = {}
-        if chestsFolder then
-            for _, item in ipairs(chestsFolder:GetChildren()) do
-                if item:IsA("BasePart") then
-                    table.insert(chests, item)
-                end
-            end
-        end
+		if #chests > 0 and root then
+			for i, chest in ipairs(chests) do
+				if not Config.Enabled or State.isHopping then
+					break
+				end
 
-        -- Bước 3: Lụm nhanh rương hoặc chuyển server
-        if #chests > 0 and root then
-            for i, chest in ipairs(chests) do
-                if not Config.Enabled or State.isHopping then break end
+				char = getCharacter()
+				root = char and char:FindFirstChild("HumanoidRootPart")
+				if not root then
+					break
+				end
 
-                char = getCharacterInFolder()
-                root = char and char:FindFirstChild("HumanoidRootPart")
-                if not root then break end
+				if chest and chest.Parent == chestsFolder then
+					setStatus(string.format("Fast lụm rương (%d/%d)...", i, #chests), Color3.fromRGB(65, 175, 115))
+					pcall(function()
+						root.AssemblyLinearVelocity = Vector3.zero
+						root.CFrame = chest.CFrame
+					end)
+					touchChest(root, chest)
+					if Config.ChestDelay > 0 then
+						task.wait(Config.ChestDelay)
+					end
+				end
+			end
+		else
+			setStatus("Đã hết rương, chuẩn bị đổi server...", Color3.fromRGB(235, 165, 50))
+			task.wait(Config.WaitBeforeHop)
 
-                if chest and chest.Parent == chestsFolder then
-                    setStatus(string.format("Fast lụm rương (%d/%d)...", i, #chests), Color3.fromRGB(65, 175, 115))
-                    pcall(function()
-                        root.AssemblyLinearVelocity = Vector3.zero
-                        root.CFrame = chest.CFrame
-                    end)
-                    touchChest(root, chest)
-                    if Config.ChestDelay > 0 then
-                        task.wait(Config.ChestDelay)
-                    end
-                end
-            end
-        else
-            setStatus("Đã hết rương, đợi chuẩn bị đổi server...", Color3.fromRGB(235, 165, 50))
-            task.wait(Config.WaitBeforeHop)
+			local hasChest = false
+			if chestsFolder then
+				for _, item in ipairs(chestsFolder:GetChildren()) do
+					if item:IsA("BasePart") then
+						hasChest = true
+						break
+					end
+				end
+			end
 
-            local hasNewChest = false
-            if chestsFolder then
-                for _, item in ipairs(chestsFolder:GetChildren()) do
-                    if item:IsA("BasePart") then
-                        hasNewChest = true
-                        break
-                    end
-                end
-            end
+			if not hasChest and Config.Enabled then
+				serverHop()
+			end
+		end
 
-            if not hasNewChest and Config.Enabled then
-                serverHop()
-            end
-        end
-
-        task.wait(0.05)
-    end
+		task.wait(0.05)
+	end
 end)
