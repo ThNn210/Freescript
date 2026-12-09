@@ -5,8 +5,18 @@ local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
+local RunService = game:GetService("RunService")
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
 
 local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait(0.2)
+	LocalPlayer = Players.LocalPlayer
+end
+
 local PlaceId = game.PlaceId
 local JobId = game.JobId
 
@@ -23,14 +33,41 @@ local Config = {
 	WaitBeforeHop = 0.8,
 	TeamName = "Pirates",
 	MaxHopRetries = 30,
-	-- Nếu đã bỏ file vào autoexec thì để "" để tránh chạy 2 lần; nếu chạy bằng loadstring thì dán link raw vào đây
+	MaxChestAttempts = 3, -- 1 rương thử tối đa bao nhiêu lần, quá thì bỏ qua
+	JoinGrace = 6,        -- giây tối thiểu ở server mới trước khi cho phép hop
+	NoFolderTimeout = 20, -- nếu workspace.Chests không xuất hiện sau X giây thì mới coi là hết rương
+	MaxVisited = 60,      -- nhớ tối đa bao nhiêu server đã vào
 	ScriptUrl = "https://raw.githubusercontent.com/ThNn210/Freescript/refs/heads/main/projectoremasteriazada_autochest_serverhop"
 }
 
 local State = {
 	isHopping = false,
-	lastTeamFire = 0
+	lastTeamFire = 0,
+	joinedAt = os.clock(),
+	queued = false
 }
+
+-- Danh sách server đã vào (được truyền qua teleport bằng queue_on_teleport)
+local Visited = {}
+local VisitedSet = {}
+local function markVisited(id)
+	if type(id) ~= "string" or id == "" or VisitedSet[id] then
+		return
+	end
+	VisitedSet[id] = true
+	table.insert(Visited, id)
+	while #Visited > Config.MaxVisited do
+		local old = table.remove(Visited, 1)
+		VisitedSet[old] = nil
+	end
+end
+
+if type(env.ChestHopVisited) == "table" then
+	for _, id in ipairs(env.ChestHopVisited) do
+		markVisited(id)
+	end
+end
+markVisited(JobId)
 
 -- ==========================================
 -- DỌN GUI CŨ & TẠO HUD V2 FAST
@@ -186,13 +223,69 @@ local function touchChest(root, chest)
 	end
 end
 
+local attempts = setmetatable({}, { __mode = "k" })
+
+local function getChests()
+	local folder = workspace:FindFirstChild("Chests")
+	local list = {}
+	if folder then
+		for _, item in ipairs(folder:GetChildren()) do
+			if item:IsA("BasePart") and (attempts[item] or 0) < Config.MaxChestAttempts then
+				table.insert(list, item)
+			end
+		end
+	end
+	return folder, list
+end
+
+-- Ghim nhân vật vào rương mỗi frame trong ChestDelay giây để server kịp nhận vị trí.
+-- Rương biến mất sớm hơn thì qua rương tiếp ngay.
+local function collectChest(chest, folder)
+	attempts[chest] = (attempts[chest] or 0) + 1
+	local untilTime = os.clock() + math.max(Config.ChestDelay, 0.1)
+
+	while os.clock() < untilTime do
+		if not Config.Enabled or State.isHopping then
+			return
+		end
+		if not chest.Parent or chest.Parent ~= folder then
+			return
+		end
+
+		local char = getCharacter()
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not root then
+			return
+		end
+
+		pcall(function()
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.CFrame = chest.CFrame
+		end)
+		touchChest(root, chest)
+		RunService.Heartbeat:Wait()
+	end
+end
+
+-- FIX 1: chỉ queue 1 lần, và mang theo danh sách server đã vào sang server mới
 local function queueNextHop()
-	local source = [[
-		local e = (getgenv and getgenv()) or _G
-		if e then e.AutoChestHopRunning = false end
-	]]
+	if State.queued then
+		return
+	end
+
+	local parts = {}
+	for _, id in ipairs(Visited) do
+		table.insert(parts, string.format("%q", id))
+	end
+
+	local source = "local e = (getgenv and getgenv()) or _G\n"
+		.. "if e then\n"
+		.. "\te.AutoChestHopRunning = false\n"
+		.. "\te.ChestHopVisited = {" .. table.concat(parts, ",") .. "}\n"
+		.. "end\n"
+
 	if Config.ScriptUrl ~= "" then
-		source = source .. string.format('\nloadstring(game:HttpGet(%q, true))()', Config.ScriptUrl)
+		source = source .. string.format('loadstring(game:HttpGet(%q, true))()', Config.ScriptUrl)
 	end
 
 	local qfn = queueonteleport
@@ -201,8 +294,52 @@ local function queueNextHop()
 		or env.queue_on_teleport
 
 	if type(qfn) == "function" then
-		pcall(qfn, source)
+		local ok = pcall(qfn, source)
+		if ok then
+			State.queued = true
+		end
 	end
+end
+
+-- FIX 3 + 5: lấy server ngẫu nhiên trên cả list, bỏ server đã vào, backoff khi lỗi API
+local function fetchCandidates()
+	local candidates = {}
+	local cursor = nil
+	for _ = 1, 3 do
+		local url = string.format(
+			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true",
+			PlaceId
+		)
+		if cursor then
+			url = url .. "&cursor=" .. cursor
+		end
+
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(game:HttpGet(url, true))
+		end)
+		if not ok or type(data) ~= "table" or type(data.data) ~= "table" then
+			return candidates, false
+		end
+
+		for _, srv in ipairs(data.data) do
+			if type(srv) == "table"
+				and type(srv.id) == "string"
+				and not VisitedSet[srv.id]
+				and tonumber(srv.playing)
+				and tonumber(srv.maxPlayers)
+				and srv.playing > 0
+				and srv.playing < srv.maxPlayers - 1 then
+				table.insert(candidates, srv.id)
+			end
+		end
+
+		if #candidates > 0 or type(data.nextPageCursor) ~= "string" then
+			break
+		end
+		cursor = data.nextPageCursor
+		task.wait(0.6)
+	end
+	return candidates, true
 end
 
 local function serverHop()
@@ -214,52 +351,36 @@ local function serverHop()
 
 	local failConn
 	failConn = TeleportService.TeleportInitFailed:Connect(function()
-		State.isHopping = false
-		if failConn then
-			failConn:Disconnect()
-		end
+		-- teleport lỗi (server đầy, 772...) -> vòng lặp sẽ tự thử server khác
+		setStatus("Teleport lỗi, thử server khác...", Color3.fromRGB(235, 165, 50))
 	end)
 
 	local tries = 0
+	local backoff = 4
 	while Config.Enabled and State.isHopping and tries < Config.MaxHopRetries do
 		tries += 1
 
-		local ok, data = pcall(function()
-			local url = string.format(
-				"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true",
-				PlaceId
-			)
-			return HttpService:JSONDecode(game:HttpGet(url, true))
-		end)
+		local list, ok = fetchCandidates()
 
-		if ok and type(data) == "table" and type(data.data) == "table" then
-			local list = {}
-			for _, srv in ipairs(data.data) do
-				if type(srv) == "table"
-					and srv.id ~= JobId
-					and tonumber(srv.playing)
-					and tonumber(srv.maxPlayers)
-					and srv.playing > 0
-					and srv.playing < srv.maxPlayers - 1 then
-					table.insert(list, srv.id)
-				end
-			end
-
+		if ok then
+			backoff = 4
 			if #list > 0 then
-				local target = list[math.random(1, math.min(#list, 5))]
+				local target = list[math.random(1, #list)]
+				markVisited(target)
 				setStatus("Đang chuyển sang server ít người...", Color3.fromRGB(80, 160, 255))
 				queueNextHop()
 				pcall(function()
 					TeleportService:TeleportToPlaceInstance(PlaceId, target, LocalPlayer)
 				end)
-				task.wait(4.5)
+				task.wait(5)
 			else
-				setStatus("Chưa có server trống, thử lại...", Color3.fromRGB(235, 165, 50))
-				task.wait(2.5)
+				setStatus("Chưa có server mới, thử lại...", Color3.fromRGB(235, 165, 50))
+				task.wait(3)
 			end
 		else
-			setStatus("Mạng/API lỗi, đợi 4s rồi thử lại...", Color3.fromRGB(235, 165, 50))
-			task.wait(4)
+			setStatus(string.format("API lỗi/rate limit, đợi %ds...", backoff), Color3.fromRGB(235, 165, 50))
+			task.wait(backoff)
+			backoff = math.min(backoff * 2, 60)
 		end
 	end
 
@@ -269,7 +390,10 @@ local function serverHop()
 	State.isHopping = false
 end
 
+-- FIX 2: chờ nhân vật & map load xong trước khi quyết định "hết rương"
 task.spawn(function()
+	State.joinedAt = os.clock()
+
 	while true do
 		if not Config.Enabled or State.isHopping then
 			task.wait(0.2)
@@ -285,15 +409,7 @@ task.spawn(function()
 		end
 
 		local root = char:FindFirstChild("HumanoidRootPart")
-		local chestsFolder = workspace:FindFirstChild("Chests")
-		local chests = {}
-		if chestsFolder then
-			for _, item in ipairs(chestsFolder:GetChildren()) do
-				if item:IsA("BasePart") then
-					table.insert(chests, item)
-				end
-			end
-		end
+		local chestsFolder, chests = getChests()
 
 		if #chests > 0 and root then
 			for i, chest in ipairs(chests) do
@@ -309,32 +425,27 @@ task.spawn(function()
 
 				if chest and chest.Parent == chestsFolder then
 					setStatus(string.format("Fast lụm rương (%d/%d)...", i, #chests), Color3.fromRGB(65, 175, 115))
-					pcall(function()
-						root.AssemblyLinearVelocity = Vector3.zero
-						root.CFrame = chest.CFrame
-					end)
-					touchChest(root, chest)
-					if Config.ChestDelay > 0 then
-						task.wait(Config.ChestDelay)
-					end
+					collectChest(chest, chestsFolder)
 				end
 			end
 		else
-			setStatus("Đã hết rương, chuẩn bị đổi server...", Color3.fromRGB(235, 165, 50))
-			task.wait(Config.WaitBeforeHop)
+			local inServer = os.clock() - State.joinedAt
 
-			local hasChest = false
-			if chestsFolder then
-				for _, item in ipairs(chestsFolder:GetChildren()) do
-					if item:IsA("BasePart") then
-						hasChest = true
-						break
-					end
+			if not chestsFolder and inServer < Config.NoFolderTimeout then
+				setStatus("Đang đợi map load...", Color3.fromRGB(235, 195, 65))
+				task.wait(0.5)
+			elseif inServer < Config.JoinGrace then
+				setStatus("Đang đợi rương xuất hiện...", Color3.fromRGB(235, 195, 65))
+				task.wait(0.5)
+			else
+				setStatus("Đã hết rương, chuẩn bị đổi server...", Color3.fromRGB(235, 165, 50))
+				task.wait(Config.WaitBeforeHop)
+
+				-- kiểm tra lại lần cuối để tránh hop nhầm do lag
+				local _, recheck = getChests()
+				if #recheck == 0 and Config.Enabled and getCharacter() then
+					serverHop()
 				end
-			end
-
-			if not hasChest and Config.Enabled then
-				serverHop()
 			end
 		end
 
